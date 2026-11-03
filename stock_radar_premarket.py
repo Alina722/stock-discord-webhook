@@ -61,9 +61,22 @@ def get_twse_stock_data(stock_id):
 # ==========================================
 # 2. 抓取 13:30 ～ 今日 08:30 的隔夜重磅訊息
 # ==========================================
+def parse_mops_datetime(date_str, time_str):
+    """解析民國字串轉為標準西元 datetime"""
+    try:
+        parts = date_str.split('/')
+        year = int(parts[0]) + 1911
+        month = int(parts[1])
+        day = int(parts[2])
+        time_clean = time_str.split()[0]
+        return datetime.strptime(f"{year}-{month:02d}-{day:02d} {time_clean}", "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
 def get_overnight_mops(stock_id):
     """
-    抓取官方重大訊息，鎖定前一交易日 13:30 至今日 08:30 之間發布的公告
+    抓取官方重大訊息，精準鎖定前一交易日 13:30 至今日 08:30 之間發布的公告
+    週一執行時會自動往前包辦整段週末
     """
     url = "https://mops.twse.com.tw/mops/web/ajax_t05st02"
     headers = {
@@ -80,21 +93,19 @@ def get_overnight_mops(stock_id):
         "co_id": stock_id
     }
 
-    # 計算時間基準點
     now = datetime.now()
-    # 如果今天是週一(weekday=0)，前一個交易日是 3 天前的週五；其餘為 1 天前
     days_back = 3 if now.weekday() == 0 else 1
-    prev_trading_day = now - timedelta(days=days_back)
-
-    roc_today = f"{now.year - 1911}/{now.strftime('%m/%d')}"
-    roc_prev = f"{prev_trading_day.year - 1911}/{prev_trading_day.strftime('%m/%d')}"
+    # 監控起點：前一交易日 13:30:00
+    start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
+    # 監控終點：今日 08:30:00（若晚上手動測試，則以當前時間為終點）
+    end_window = now.replace(hour=8, minute=30, second=0, microsecond=0)
+    if now > end_window:
+        end_window = now
 
     announcements = []
 
     try:
         res = requests.post(url, data=payload, headers=headers, timeout=10)
-        
-        # 先檢查網頁裡到底有沒有表格標籤，沒有就代表今天零公告
         if "<table" not in res.text:
             return []
 
@@ -111,16 +122,12 @@ def get_overnight_mops(stock_id):
             if not subject or subject == "nan":
                 continue
 
-            is_today_premarket = (date_str == roc_today and time_str <= "08:30:00")
-            is_prev_postmarket = (date_str == roc_prev and time_str >= "13:30:00")
-            is_weekend = (days_back == 3 and roc_prev < date_str < roc_today)
-
-            if is_today_premarket or is_prev_postmarket or is_weekend:
+            dt = parse_mops_datetime(date_str, time_str)
+            if dt and (start_window <= dt <= end_window):
                 announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
 
         return announcements
     except ValueError:
-        # 沒找到表格代表完全沒有公告，正常回傳空清單
         return []
     except Exception as e:
         print(f"⚠️ 解析 {stock_id} 盤前重訊失敗: {e}")
@@ -135,9 +142,8 @@ def build_premarket_card(stock_info, stock_data, announcements):
     stock_id = stock_info["id"]
     stock_name = stock_info["name"]
 
-    # 若有隔夜突發公告，使用橘黃色警戒 (0xF39C12)；若無則依 MA5 站穩與否顯示綠/紅
     if announcements:
-        card_color = 0xF39C12
+        card_color = 0xF39C12  # 有隔夜突發公告：警戒橘黃
         mops_content = "\n\n".join(announcements[:3])
     else:
         card_color = 0x2ECC71 if stock_data["profit_5d"] else 0xE74C3C
@@ -177,6 +183,10 @@ def build_premarket_card(stock_info, stock_data, announcements):
 if __name__ == "__main__":
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     print(f"🚀 [{now_str}] 啟動盤前雙標的大禮包雷達 (2330 + 0050)...")
+    
+    if not DISCORD_WEBHOOK_URL:
+        raise ValueError("❌ 找不到 DISCORD_WEBHOOK_URL 環境變數，請先在 GitHub Secrets 設定！")
+
     cards = []
 
     for item in TARGET_STOCKS:
