@@ -17,44 +17,75 @@ TARGET_STOCKS = [
 
 
 # ==========================================
-# 1. 抓取證交所最新收盤數據與均線
+# 1. 抓取足量歷史資料並計算 MA5, MA10, MA20, MA120
 # ==========================================
 def get_twse_stock_data(stock_id):
-    """取得最近一個交易日的收盤價、成交量與 MA5/MA20 成本防線"""
-    url = f"https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?response=json&stockNo={stock_id}"
+    """
+    回溯抓取足夠月份以累積至少 120 筆收盤價，
+    精確計算 MA5, MA10, MA20, MA120
+    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     }
+    
+    all_rows = []
+    fields = []
+    
+    now = datetime.now()
+    # 往前抓 7 個月，確保至少有 130~140 個交易日足以計算 120MA
+    for m in range(7):
+        target_date = now - timedelta(days=m * 30)
+        date_str = target_date.strftime("%Y%m01")
+        url = f"https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?response=json&date={date_str}&stockNo={stock_id}"
+        
+        try:
+            res = requests.get(url, headers=headers, timeout=10)
+            data = res.json()
+            if data.get("stat") == "OK" and "data" in data:
+                if not fields:
+                    fields = data.get("fields", [])
+                all_rows.extend(data["data"])
+            time.sleep(0.5)  # 禮貌性間隔，避免觸發證交所頻率限制
+        except Exception as e:
+            print(f"⚠️ 抓取 {stock_id} 月份 {date_str} 異常: {e}")
+            continue
+
+    if not all_rows:
+        return None
 
     try:
-        response = requests.get(url, headers=headers, timeout=10)
-        data = response.json()
-
-        if data.get("stat") != "OK":
-            return None
-
-        df = pd.DataFrame(data["data"], columns=data["fields"])
-        df["收盤價"] = df["收盤價"].str.replace(",", "").astype(float)
-        df["成交股數"] = df["成交股數"].str.replace(",", "").astype(int)
+        df = pd.DataFrame(all_rows, columns=fields)
+        # 去除跨月重複拉取到的日期並依時間排序
+        df = df.drop_duplicates(subset=["日期"]).sort_values("日期").reset_index(drop=True)
+        
+        df["收盤價"] = df["收盤價"].astype(str).str.replace(",", "").astype(float)
+        df["成交股數"] = df["成交股數"].astype(str).str.replace(",", "").astype(int)
 
         close_prices = df["收盤價"]
         current_price = close_prices.iloc[-1]
         today_volume = df["成交股數"].iloc[-1] // 1000
 
+        # 計算各週期均線
         ma5 = round(close_prices.tail(5).mean(), 2)
+        ma10 = round(close_prices.tail(10).mean(), 2) if len(close_prices) >= 10 else round(close_prices.mean(), 2)
         ma20 = round(close_prices.tail(20).mean(), 2) if len(close_prices) >= 20 else round(close_prices.mean(), 2)
+        ma120 = round(close_prices.tail(120).mean(), 2) if len(close_prices) >= 120 else round(close_prices.mean(), 2)
 
         return {
             "date": df["日期"].iloc[-1],
             "price": current_price,
             "volume_lots": today_volume,
             "ma5": ma5,
+            "ma10": ma10,
             "ma20": ma20,
+            "ma120": ma120,
             "profit_5d": current_price >= ma5,
-            "profit_20d": current_price >= ma20
+            "profit_10d": current_price >= ma10,
+            "profit_20d": current_price >= ma20,
+            "profit_120d": current_price >= ma120
         }
     except Exception as e:
-        print(f"⚠️ 抓取 {stock_id} 行情失敗: {e}")
+        print(f"⚠️ 解析 {stock_id} 均線數據失敗: {e}")
         return None
 
 
@@ -76,7 +107,6 @@ def parse_mops_datetime(date_str, time_str):
 def get_overnight_mops(stock_id):
     """
     抓取官方重大訊息，精準鎖定前一交易日 13:30 至今日 08:30 之間發布的公告
-    週一執行時會自動往前包辦整段週末
     """
     url = "https://mops.twse.com.tw/mops/web/ajax_t05st02"
     headers = {
@@ -95,9 +125,7 @@ def get_overnight_mops(stock_id):
 
     now = datetime.now()
     days_back = 3 if now.weekday() == 0 else 1
-    # 監控起點：前一交易日 13:30:00
     start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
-    # 監控終點：今日 08:30:00（若晚上手動測試，則以當前時間為終點）
     end_window = now.replace(hour=8, minute=30, second=0, microsecond=0)
     if now > end_window:
         end_window = now
@@ -135,22 +163,27 @@ def get_overnight_mops(stock_id):
 
 
 # ==========================================
-# 3. 組裝盤前大禮包專用卡片
+# 3. 組裝包含 5/10/20/120 MA 的情報卡片
 # ==========================================
 def build_premarket_card(stock_info, stock_data, announcements):
-    """將隔夜重訊與最新防線組裝成一張 Discord Embed 卡片"""
+    """將隔夜重訊與多階均線防線組裝成一張 Discord Embed 卡片"""
     stock_id = stock_info["id"]
     stock_name = stock_info["name"]
 
     if announcements:
-        card_color = 0xF39C12  # 有隔夜突發公告：警戒橘黃
+        card_color = 0xF39C12
         mops_content = "\n\n".join(announcements[:3])
     else:
         card_color = 0x2ECC71 if stock_data["profit_5d"] else 0xE74C3C
         mops_content = "🟢 **隔夜無重大營運申報**\n（內部無利空事件，開盤主要關注外圍盤勢與美股連動）"
 
-    status_5d = "🟢 **買方仍處獲利區**" if stock_data["profit_5d"] else "🔴 **近 5 日進場者轉為浮虧套牢**"
-    status_20d = "🟢 **站穩月線防守區**" if stock_data["profit_20d"] else "🔴 **跌破月線成本線**"
+    def status_tag(is_profit, label):
+        return f"🟢 **站穩{label}**" if is_profit else f"🔴 **跌破{label}**"
+
+    st_5d = status_tag(stock_data["profit_5d"], "週線")
+    st_10d = status_tag(stock_data["profit_10d"], "雙週線")
+    st_20d = status_tag(stock_data["profit_20d"], "月線")
+    st_120d = status_tag(stock_data["profit_120d"], "半年線")
 
     embed = {
         "title": f"🌅 盤前情報雷達：{stock_name} ({stock_id})",
@@ -163,8 +196,13 @@ def build_premarket_card(stock_info, stock_data, announcements):
                 "inline": True
             },
             {
-                "name": "🛡️ 成本獲利防線",
-                "value": f"**MA5：** `{stock_data['ma5']}` 元 ({status_5d})\n**MA20：** `{stock_data['ma20']}` 元 ({status_20d})",
+                "name": "🛡️ 成本獲利防線矩陣",
+                "value": (
+                    f"• **MA5（週線）：** `{stock_data['ma5']}` 元 ({st_5d})\n"
+                    f"• **MA10（雙週線）：** `{stock_data['ma10']}` 元 ({st_10d})\n"
+                    f"• **MA20（月線）：** `{stock_data['ma20']}` 元 ({st_20d})\n"
+                    f"• **MA120（半年線）：** `{stock_data['ma120']}` 元 ({st_120d})"
+                ),
                 "inline": False
             },
             {
@@ -182,7 +220,7 @@ def build_premarket_card(stock_info, stock_data, announcements):
 # ==========================================
 if __name__ == "__main__":
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    print(f"🚀 [{now_str}] 啟動盤前雙標的大禮包雷達 (2330 + 0050)...")
+    print(f"🚀 [{now_str}] 啟動包含 5/10/20/120 MA 的盤前雙標的雷達 (2330 + 0050)...")
     
     if not DISCORD_WEBHOOK_URL:
         raise ValueError("❌ 找不到 DISCORD_WEBHOOK_URL 環境變數，請先在 GitHub Secrets 設定！")
@@ -192,9 +230,9 @@ if __name__ == "__main__":
     for item in TARGET_STOCKS:
         sid = item["id"]
         sname = item["name"]
-        print(f"📡 正在處理 [{sname} ({sid})] 隔夜情報...")
+        print(f"📡 正在處理 [{sname} ({sid})] 歷史走勢與隔夜情報...")
 
-        # 抓行情防線
+        # 抓行情與 5/10/20/120 均線
         stock_data = get_twse_stock_data(sid)
         time.sleep(1)
 
@@ -207,13 +245,13 @@ if __name__ == "__main__":
             cards.append(card)
 
     if cards:
-        print(f"📦 打包完成，共 {len(cards)} 張盤前卡片，推播至 Discord...")
+        print(f"📦 打包完成，共 {len(cards)} 張多週期防線卡片，推播至 Discord...")
         payload = {
             "username": "台股盤前情報雷達",
             "embeds": cards
         }
         res = requests.post(DISCORD_WEBHOOK_URL, json=payload)
         if res.status_code == 204:
-            print("🎉 盤前雙標的大禮包已順利送達頻道！")
+            print("🎉 多週期盤前大禮包已順利送達頻道！")
         else:
             print(f"❌ 推送失敗: {res.status_code}, {res.text}")
