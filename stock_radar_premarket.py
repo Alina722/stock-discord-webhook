@@ -121,21 +121,12 @@ def parse_mops_datetime(date_str, time_str):
 
 def get_overnight_mops(stock_id):
     """
-    抓取官方重大訊息，精準鎖定前一交易日 13:30 至今日 08:30 之間發布的公告
+    抓取官方重大訊息：支援跨日（包含昨日下午與今晨）
     """
     url = "https://mops.twse.com.tw/mops/web/ajax_t05st02"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Content-Type": "application/x-www-form-urlencoded"
-    }
-    payload = {
-        "encodeURIComponent": "1",
-        "step": "1",
-        "firstin": "1",
-        "off": "1",
-        "order": "2",
-        "type": "today",
-        "co_id": stock_id
     }
 
     now = datetime.now(TZ_TW)
@@ -145,19 +136,39 @@ def get_overnight_mops(stock_id):
     if now > end_window:
         end_window = now
 
+    # 民國年份（例如 2026 年為 115）
+    roc_year = str(now.year - 1911)
+
+    # 切換為查詢該年度歷史重訊，確保昨日下午的公告能被撈回
+    payload = {
+        "encodeURIComponent": "1",
+        "step": "1",
+        "firstin": "1",
+        "off": "1",
+        "year": roc_year,
+        "co_id": stock_id
+    }
+
     announcements = []
 
     try:
-        res = requests.post(url, data=payload, headers=headers, timeout=10)
+        res = requests.post(url, data=payload, headers=headers, timeout=12)
         if "<table" not in res.text:
             return []
 
         tables = pd.read_html(res.text, flavor="lxml")
-        if len(tables) < 2:
+        
+        # 尋找含有「主旨」與「發言時間」的表格
+        target_df = None
+        for t in tables:
+            if "主旨" in t.columns and "發言時間" in t.columns:
+                target_df = t
+                break
+
+        if target_df is None:
             return []
 
-        df_mops = tables[1]
-        for _, row in df_mops.iterrows():
+        for _, row in target_df.iterrows():
             subject = str(row.get("主旨", "")).strip()
             time_str = str(row.get("發言時間", "")).strip()
             date_str = str(row.get("發言日期", "")).strip()
@@ -166,6 +177,7 @@ def get_overnight_mops(stock_id):
                 continue
 
             dt = parse_mops_datetime(date_str, time_str)
+            # 精準比對時間窗口（昨日 13:30 ~ 今日 08:30）
             if dt and (start_window <= dt <= end_window):
                 announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
 
