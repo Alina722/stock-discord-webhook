@@ -106,19 +106,28 @@ def get_twse_stock_data(stock_id):
 # 2. 抓取隔夜重大訊息（走官方 OpenAPI JSON 正門）
 # ==========================================
 def parse_mops_datetime(date_str, time_str):
-    """防呆解析：支援 115/11/03 與 15:55:14 或 155514"""
+    """防呆解析：支援 1151103 / 115/11/03 與 155514 / 15:55:14"""
     try:
-        d_clean = re.sub(r"[^\d/]", "", str(date_str))
-        parts = d_clean.split('/')
-        year = int(parts[0]) + 1911
-        month = int(parts[1])
-        day = int(parts[2])
+        # 清理並提取所有數字
+        d_clean = re.sub(r"\D", "", str(date_str))
+        
+        # 情況 A: 純數字格式 (如 1151103，後 4 碼固定為月日時)
+        if len(d_clean) >= 6:
+            year = int(d_clean[:-4]) + 1911
+            month = int(d_clean[-4:-2])
+            day = int(d_clean[-2:])
+        # 情況 B: 帶分隔符號格式 (如 115/11/03)
+        elif "/" in str(date_str):
+            parts = str(date_str).strip().split('/')
+            year = int(parts[0]) + 1911
+            month = int(parts[1])
+            day = int(parts[2])
+        else:
+            return None
 
-        t_clean = str(time_str).strip().replace(" ", "")
-        if ":" in t_clean:
-            t_parts = t_clean.split(":")
-            h, m, s = int(t_parts[0]), int(t_parts[1]), int(t_parts[2])
-        elif len(t_clean) >= 6:
+        # 清理時間字串 (純數字)
+        t_clean = re.sub(r"\D", "", str(time_str))
+        if len(t_clean) >= 6:
             h = int(t_clean[:2])
             m = int(t_clean[2:4])
             s = int(t_clean[4:6])
