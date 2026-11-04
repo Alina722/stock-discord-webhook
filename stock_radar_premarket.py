@@ -21,7 +21,7 @@ TZ_TW = ZoneInfo("Asia/Taipei")
 
 
 # ==========================================
-# 1. 抓取歷史走勢與計算 MA5, MA10, MA20, MA120
+# 1. 抓取歷史走勢與計算均線
 # ==========================================
 def get_twse_stock_data(stock_id):
     headers = {
@@ -99,7 +99,7 @@ def get_twse_stock_data(stock_id):
 
 
 # ==========================================
-# 2. 抓取隔夜重大訊息（帶點擊跳轉超連結）
+# 2. 抓取隔夜重大訊息（精簡標題 + 超連結跳轉）
 # ==========================================
 def parse_mops_datetime(date_str, time_str):
     try:
@@ -152,8 +152,7 @@ def get_overnight_mops(stock_id):
             for item in data:
                 raw_values = [str(v).strip() for v in item.values()]
                 if str(stock_id) in raw_values:
-                    print(f"🔍 [{stock_id}] 原始欄位內容: {item}")
-
+                    # 1. 抓取日期與時間
                     date_str = ""
                     time_str = ""
                     for k, v in item.items():
@@ -175,29 +174,36 @@ def get_overnight_mops(stock_id):
 
                     dt = parse_mops_datetime(date_str, time_str)
                     if dt and (start_window <= dt <= end_window):
-                        # 動態萃取最長字串作為主旨
-                        candidates = []
+                        # 2. 精確提取標題（優先找明確標題欄位，排除多行全文）
+                        title = ""
                         for k, v in item.items():
-                            v_str = str(v).strip()
-                            if v_str not in [date_str, time_str, str(stock_id)] and len(v_str) > 4:
-                                candidates.append(v_str)
+                            k_lower = k.lower()
+                            if ("主旨" in k or "subject" in k or "事由" in k or "brief" in k) and "詳細" not in k and "content" not in k_lower:
+                                title = str(v).strip()
+                                break
                         
-                        subject = max(candidates, key=len) if candidates else "公告詳細申報內容"
+                        # 如果找不到，挑選長度在 10 ~ 120 字元之間的單行精簡標題
+                        if not title:
+                            candidates = [
+                                str(v).strip() for v in item.values()
+                                if 10 <= len(str(v).strip()) <= 120 and "\n" not in str(v).strip()
+                            ]
+                            title = candidates[0] if candidates else "點擊查看重大申報條款"
+
+                        # 限制最多 100 字，避免撐爆 Embed
+                        if len(title) > 100:
+                            title = title[:97] + "..."
 
                         t_clean = re.sub(r"\D", "", time_str)
                         d_clean = re.sub(r"\D", "", date_str)
                         display_date = f"{d_clean[:-4]}/{d_clean[-4:-2]}/{d_clean[-2:]}" if len(d_clean) >= 6 else date_str
                         display_time = f"{t_clean[:2]}:{t_clean[2:4]}:{t_clean[4:6]}" if len(t_clean) >= 6 else time_str
 
-                        # MOPS 官方即時重大訊息查詢頁面網址
-                        mops_url = f"https://mops.twse.com.tw/mops/web/t05st02"
-
-                        print(f"🎯 成功捕捉重訊: [{display_date} {display_time}] {subject}")
-                        # 製作帶有 Markdown 點擊跳轉的文字連結
+                        mops_url = "https://mops.twse.com.tw/mops/web/t05st02"
+                        print(f"🎯 成功捕捉重訊: [{display_date} {display_time}] {title}")
                         announcements.append(
                             f"⏱️ `{display_date} {display_time}`\n"
-                            f"📢 **[{subject}]({mops_url})**\n"
-                            f"👉 [點擊前往 MOPS 查看原文條款]({mops_url})"
+                            f"📢 **[{title}]({mops_url})**"
                         )
         else:
             print(f"⚠️ TWSE OpenAPI 回應狀態碼: {res.status_code}")
@@ -217,7 +223,7 @@ def build_premarket_card(stock_info, stock_data, announcements, countdown_str):
 
     if announcements:
         card_color = 0xF39C12
-        mops_content = "\n\n".join(announcements[:3])
+        mops_content = "\n\n".join(announcements[:2])  # 最多取 2 則，確保不爆字數
     else:
         card_color = 0x2ECC71 if stock_data["profit_5d"] else 0xE74C3C
         mops_content = "🟢 **隔夜無重大營運申報**\n（內部無利空事件，關注外圍美股與台指期夜盤）"
@@ -232,7 +238,6 @@ def build_premarket_card(stock_info, stock_data, announcements, countdown_str):
 
     embed = {
         "title": f"🌅 盤前雷達：{stock_name} ({stock_id})",
-        # 標題也支援直接點擊跳轉至證交所個股頁面
         "url": f"https://www.twse.com.tw/zh/trading/historical/stock-day.html",
         "description": f"前日收盤基準：`民國 {stock_data['date']}`\n{countdown_str}",
         "color": card_color,
@@ -286,8 +291,6 @@ if __name__ == "__main__":
     else:
         countdown_str = "🟢 **台股現已正式開盤交易中**"
 
-    cards = []
-
     for item in TARGET_STOCKS:
         sid = item["id"]
         sname = item["name"]
@@ -301,16 +304,14 @@ if __name__ == "__main__":
 
         if stock_data:
             card = build_premarket_card(item, stock_data, mops_info, countdown_str)
-            cards.append(card)
-
-    if cards:
-        print(f"📦 打包完成，共 {len(cards)} 張多週期防線卡片，推播至 Discord...")
-        payload = {
-            "username": "台股盤前情報雷達",
-            "embeds": cards
-        }
-        res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
-        if res.status_code == 204:
-            print("🎉 多週期盤前大禮包已順利送達頻道！")
-        else:
-            print(f"❌ 推送失敗: {res.status_code}, {res.text}")
+            # 單獨推送每檔個股，避免彼此互相干擾或超出字數限制
+            payload = {
+                "username": "台股盤前情報雷達",
+                "embeds": [card]
+            }
+            res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
+            if res.status_code == 204:
+                print(f"✅ [{sname}] 卡片推送成功！")
+            else:
+                print(f"❌ [{sname}] 推送失敗: {res.status_code}, {res.text}")
+            time.sleep(1)
