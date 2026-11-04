@@ -1,5 +1,6 @@
 # stock_radar_premarket.py
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -16,7 +17,6 @@ TARGET_STOCKS = [
     {"id": "0050", "name": "元大台灣50"}
 ]
 
-# 嚴格鎖定台灣時區 (UTC+8)
 TZ_TW = ZoneInfo("Asia/Taipei")
 
 
@@ -35,7 +35,6 @@ def get_twse_stock_data(stock_id):
     
     all_rows = []
     fields = []
-    
     now = datetime.now(TZ_TW)
     
     for m in range(7):
@@ -43,7 +42,6 @@ def get_twse_stock_data(stock_id):
         date_str = target_date.strftime("%Y%m01")
         url = f"https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?response=json&date={date_str}&stockNo={stock_id}"
         
-        # 單月重試機制（最多嘗試 2 次）
         for attempt in range(2):
             try:
                 res = requests.get(url, headers=headers, timeout=12)
@@ -81,7 +79,6 @@ def get_twse_stock_data(stock_id):
         current_price = close_prices.iloc[-1]
         today_volume = df["成交股數"].iloc[-1] // 1000
 
-        # 計算各週期均線
         ma5 = round(close_prices.tail(5).mean(), 2)
         ma10 = round(close_prices.tail(10).mean(), 2) if len(close_prices) >= 10 else round(close_prices.mean(), 2)
         ma20 = round(close_prices.tail(20).mean(), 2) if len(close_prices) >= 20 else round(close_prices.mean(), 2)
@@ -106,92 +103,105 @@ def get_twse_stock_data(stock_id):
 
 
 # ==========================================
-# 2. 抓取隔夜重大訊息（支援跨日，鎖定昨天 13:30 ～ 今日開盤前）
+# 2. 抓取隔夜重大訊息（防呆解析版）
 # ==========================================
 def parse_mops_datetime(date_str, time_str):
-    """解析民國字串轉為標準西元 datetime（含台北時區）"""
+    """防呆解析：支援 15:55:14 或 155514 等多種格式"""
     try:
-        parts = date_str.split('/')
+        # 清理並提取民國年月日
+        d_clean = re.sub(r"[^\d/]", "", str(date_str))
+        parts = d_clean.split('/')
         year = int(parts[0]) + 1911
         month = int(parts[1])
         day = int(parts[2])
-        time_clean = time_str.split()[0]
-        dt = datetime.strptime(f"{year}-{month:02d}-{day:02d} {time_clean}", "%Y-%m-%d %H:%M:%S")
-        return dt.replace(tzinfo=TZ_TW)
-    except Exception:
+
+        # 清理時間字串
+        t_clean = str(time_str).strip().replace(" ", "")
+        
+        # 情況 A: 帶冒號 "15:55:14"
+        if ":" in t_clean:
+            t_parts = t_clean.split(":")
+            h, m, s = int(t_parts[0]), int(t_parts[1]), int(t_parts[2])
+        # 情況 B: 純數字 "155514"
+        elif len(t_clean) >= 6:
+            h = int(t_clean[:2])
+            m = int(t_clean[2:4])
+            s = int(t_clean[4:6])
+        else:
+            return None
+
+        dt = datetime(year, month, day, h, m, s, tzinfo=TZ_TW)
+        return dt
+    except Exception as e:
+        print(f"⚠️ 時間解析失敗 [{date_str}] [{time_str}]: {e}")
         return None
 
 def get_overnight_mops(stock_id):
     """
-    改用 ajax_t05st01 歷史年度介面，跨日精準捕獲昨日下午 13:30 至今日盤前的官方公告
+    抓取官方重大訊息：自動嘗試 t05st01 (歷史) 與 t05st02 (當日)
     """
-    url = "https://mops.twse.com.tw/mops/web/ajax_t05st01"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Content-Type": "application/x-www-form-urlencoded"
     }
 
     now = datetime.now(TZ_TW)
-    # 週一往前抓 3 天（涵蓋週五盤後與週末），其餘往前抓 1 天
     days_back = 3 if now.weekday() == 0 else 1
     start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
     
-    # 盤前自動跑時以 08:30 為截止點；若白天手動測試則以當下時間為截止點
+    # 盤前自動跑鎖定 08:30，手動測試則寬限到當前時間
     premarket_cutoff = now.replace(hour=8, minute=30, second=0, microsecond=0)
     end_window = premarket_cutoff if now <= premarket_cutoff else now
 
     roc_year = str(now.year - 1911)
 
-    payload = {
-        "encodeURIComponent": "1",
-        "step": "1",
-        "firstin": "1",
-        "off": "1",
-        "year": roc_year,
-        "co_id": stock_id
-    }
+    # 雙向保險：歷史 t05st01 與 今日 t05st02 都抓
+    endpoints = [
+        ("https://mops.twse.com.tw/mops/web/ajax_t05st01", {"encodeURIComponent": "1", "step": "1", "firstin": "1", "off": "1", "year": roc_year, "co_id": stock_id}),
+        ("https://mops.twse.com.tw/mops/web/ajax_t05st02", {"encodeURIComponent": "1", "step": "1", "firstin": "1", "off": "1", "order": "2", "type": "today", "co_id": stock_id})
+    ]
 
     announcements = []
+    seen_subjects = set()
 
-    try:
-        res = requests.post(url, data=payload, headers=headers, timeout=12)
-        if "<table" not in res.text:
-            print(f"⚠️ [{stock_id}] MOPS 回傳內容無 table")
-            return []
-
-        tables = pd.read_html(res.text, flavor="lxml")
-        target_df = None
-        for t in tables:
-            if any("主旨" in str(col) for col in t.columns):
-                target_df = t
-                break
-
-        if target_df is None:
-            print(f"⚠️ [{stock_id}] 找不到包含主旨的表格")
-            return []
-
-        # 扁平化多重欄位
-        if isinstance(target_df.columns, pd.MultiIndex):
-            target_df.columns = [c[-1] for c in target_df.columns]
-
-        for _, row in target_df.iterrows():
-            subject = str(row.get("主旨", "")).strip()
-            time_str = str(row.get("發言時間", "")).strip()
-            date_str = str(row.get("發言日期", "")).strip()
-
-            if not subject or subject == "nan" or "主旨" in subject:
+    for url, payload in endpoints:
+        try:
+            res = requests.post(url, data=payload, headers=headers, timeout=12)
+            if "<table" not in res.text:
                 continue
 
-            dt = parse_mops_datetime(date_str, time_str)
-            if dt and (start_window <= dt <= end_window):
-                print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
-                announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
+            tables = pd.read_html(res.text, flavor="lxml")
+            for t in tables:
+                # 扁平化欄位
+                if isinstance(t.columns, pd.MultiIndex):
+                    t.columns = [str(c[-1]).strip() for c in t.columns]
+                else:
+                    t.columns = [str(c).strip() for c in t.columns]
 
-        return announcements
+                if "主旨" not in t.columns:
+                    continue
 
-    except Exception as e:
-        print(f"⚠️ 解析 {stock_id} 盤前重訊失敗: {e}")
-        return []
+                for _, row in t.iterrows():
+                    subject = str(row.get("主旨", "")).strip()
+                    time_str = str(row.get("發言時間", "")).strip()
+                    date_str = str(row.get("發言日期", "")).strip()
+
+                    if not subject or subject == "nan" or "主旨" in subject:
+                        continue
+
+                    dt = parse_mops_datetime(date_str, time_str)
+                    
+                    if dt and (start_window <= dt <= end_window):
+                        key = f"{date_str}_{time_str}_{subject}"
+                        if key not in seen_subjects:
+                            seen_subjects.add(key)
+                            print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
+                            announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
+
+        except Exception as e:
+            print(f"⚠️ 抓取 {stock_id} 重訊異常 ({url}): {e}")
+
+    return announcements
 
 
 # ==========================================
@@ -260,7 +270,6 @@ if __name__ == "__main__":
     if not DISCORD_WEBHOOK_URL:
         raise ValueError("❌ 找不到 DISCORD_WEBHOOK_URL 環境變數，請先在 GitHub Secrets 設定！")
 
-    # 計算開盤倒數
     market_open = now_tw.replace(hour=9, minute=0, second=0, microsecond=0)
     time_diff = market_open - now_tw
     total_seconds = int(time_diff.total_seconds())
@@ -278,11 +287,9 @@ if __name__ == "__main__":
         sname = item["name"]
         print(f"📡 正在處理 [{sname} ({sid})] 歷史走勢與隔夜情報...")
 
-        # 抓行情與 5/10/20/120 均線
         stock_data = get_twse_stock_data(sid)
         time.sleep(2)
 
-        # 抓隔夜重訊（包含昨日下午與今晨）
         mops_info = get_overnight_mops(sid)
         time.sleep(2)
 
