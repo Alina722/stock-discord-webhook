@@ -142,4 +142,139 @@ def get_overnight_mops(stock_id):
     }
 
     now = datetime.now(TZ_TW)
-    days_
+    days_back = 3 if now.weekday() == 0 else 1
+    start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
+    
+    premarket_cutoff = now.replace(hour=8, minute=30, second=0, microsecond=0)
+    end_window = premarket_cutoff if now <= premarket_cutoff else now
+
+    announcements = []
+
+    try:
+        res = requests.get(url, headers=headers, timeout=12)
+        if res.status_code == 200:
+            data = res.json()
+            for item in data:
+                # 匹配公司代號（如 2330）
+                if str(item.get("公司代號", "")).strip() == str(stock_id):
+                    subject = str(item.get("主旨", "")).strip()
+                    date_str = str(item.get("發言日期", "")).strip()
+                    time_str = str(item.get("發言時間", "")).strip()
+
+                    dt = parse_mops_datetime(date_str, time_str)
+                    if dt and (start_window <= dt <= end_window):
+                        print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
+                        announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
+        else:
+            print(f"⚠️ TWSE OpenAPI 回應狀態碼: {res.status_code}")
+
+    except Exception as e:
+        print(f"⚠️ TWSE OpenAPI 抓取異常: {e}")
+
+    return announcements
+
+
+# ==========================================
+# 3. 組裝 Discord Embed 卡片
+# ==========================================
+def build_premarket_card(stock_info, stock_data, announcements, countdown_str):
+    stock_id = stock_info["id"]
+    stock_name = stock_info["name"]
+
+    if announcements:
+        card_color = 0xF39C12
+        mops_content = "\n\n".join(announcements[:3])
+    else:
+        card_color = 0x2ECC71 if stock_data["profit_5d"] else 0xE74C3C
+        mops_content = "🟢 **隔夜無重大營運申報**\n（內部無利空事件，關注外圍美股與台指期夜盤）"
+
+    def status_tag(is_profit, label):
+        return f"🟢 **站穩{label}**" if is_profit else f"🔴 **跌破{label}**"
+
+    st_5d = status_tag(stock_data["profit_5d"], "週線")
+    st_10d = status_tag(stock_data["profit_10d"], "雙週線")
+    st_20d = status_tag(stock_data["profit_20d"], "月線")
+    st_120d = status_tag(stock_data["profit_120d"], "半年線")
+
+    embed = {
+        "title": f"🌅 盤前雷達：{stock_name} ({stock_id})",
+        "description": f"前日收盤基準：`民國 {stock_data['date']}`\n{countdown_str}",
+        "color": card_color,
+        "fields": [
+            {
+                "name": "📌 前日定格行情",
+                "value": f"**收盤價：** `{stock_data['price']}` 元\n**成交量：** `{stock_data['volume_lots']:,}` 張",
+                "inline": True
+            },
+            {
+                "name": "🛡️ 成本獲利防線矩陣",
+                "value": (
+                    f"• **MA5（週線）：** `{stock_data['ma5']}` 元 ({st_5d})\n"
+                    f"• **MA10（雙週線）：** `{stock_data['ma10']}` 元 ({st_10d})\n"
+                    f"• **MA20（月線）：** `{stock_data['ma20']}` 元 ({st_20d})\n"
+                    f"• **MA120（半年線）：** `{stock_data['ma120']}` 元 ({st_120d})"
+                ),
+                "inline": False
+            },
+            {
+                "name": "🏛️ 隔夜 MOPS 重大訊息過濾",
+                "value": mops_content,
+                "inline": False
+            }
+        ],
+        "footer": {
+            "text": "GitHub Actions 自動排程推送"
+        },
+        "timestamp": datetime.now(TZ_TW).isoformat()
+    }
+    return embed
+
+
+# ==========================================
+# 4. 主執行入口
+# ==========================================
+if __name__ == "__main__":
+    now_tw = datetime.now(TZ_TW)
+    print(f"🚀 [{now_tw.strftime('%Y-%m-%d %H:%M:%S')}] 啟動盤前情報雷達 (2330 + 0050)...")
+    
+    if not DISCORD_WEBHOOK_URL:
+        raise ValueError("❌ 找不到 DISCORD_WEBHOOK_URL 環境變數，請先在 GitHub Secrets 設定！")
+
+    market_open = now_tw.replace(hour=9, minute=0, second=0, microsecond=0)
+    time_diff = market_open - now_tw
+    total_seconds = int(time_diff.total_seconds())
+
+    if total_seconds > 0:
+        minutes, seconds = divmod(total_seconds, 60)
+        countdown_str = f"⏳ 距離 09:00 開盤尚餘：**{minutes} 分 {seconds} 秒**"
+    else:
+        countdown_str = "🟢 **台股現已正式開盤交易中**"
+
+    cards = []
+
+    for item in TARGET_STOCKS:
+        sid = item["id"]
+        sname = item["name"]
+        print(f"📡 正在處理 [{sname} ({sid})] 歷史走勢與隔夜情報...")
+
+        stock_data = get_twse_stock_data(sid)
+        time.sleep(2)
+
+        mops_info = get_overnight_mops(sid)
+        time.sleep(2)
+
+        if stock_data:
+            card = build_premarket_card(item, stock_data, mops_info, countdown_str)
+            cards.append(card)
+
+    if cards:
+        print(f"📦 打包完成，共 {len(cards)} 張多週期防線卡片，推播至 Discord...")
+        payload = {
+            "username": "台股盤前情報雷達",
+            "embeds": cards
+        }
+        res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
+        if res.status_code == 204:
+            print("🎉 多週期盤前大禮包已順利送達頻道！")
+        else:
+            print(f"❌ 推送失敗: {res.status_code}, {res.text}")
