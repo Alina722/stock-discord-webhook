@@ -306,7 +306,7 @@ if __name__ == "__main__":
             card = build_premarket_card(item, stock_data, mops_info, countdown_str)
             # 單獨推送每檔個股，避免彼此互相干擾或超出字數限制
             payload = {
-                "username": "台股盤前情報雷達",
+                "username": "台股小幫手",
                 "embeds": [card]
             }
             res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
