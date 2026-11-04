@@ -1,9 +1,10 @@
 # stock_radar_premarket.py
-import requests
-import pandas as pd
+import os
 import time
 from datetime import datetime, timedelta
-import os
+from zoneinfo import ZoneInfo
+import pandas as pd
+import requests
 
 # ==========================================
 # ⚙️ 設定區
@@ -14,6 +15,8 @@ TARGET_STOCKS = [
     {"id": "2330", "name": "台積電"},
     {"id": "0050", "name": "元大台灣50"}
 ]
+
+TZ_TW = ZoneInfo("Asia/Taipei")
 
 
 # ==========================================
@@ -50,10 +53,10 @@ def get_twse_stock_data(stock_id):
                     if not fields:
                         fields = data.get("fields", [])
                     all_rows.extend(data["data"])
-                    time.sleep(0.8)  # 稍微拉長間隔到 0.8 秒，更安全
+                    time.sleep(0.8)
                     break
                 elif "查詢頻率過高" in str(stat):
-                    print(f"⚠️ [{stock_id}] {date_str} 觸發頻率限制，休息 3 秒後重試...")
+                    print(f"⚠️ [{stock_id}] {date_str} 觸發頻率限制，休息 3.5 秒後重試...")
                     time.sleep(3.5)
                 else:
                     print(f"⚠️ [{stock_id}] {date_str} TWSE 回應非 OK: {stat}")
@@ -104,14 +107,15 @@ def get_twse_stock_data(stock_id):
 # 2. 抓取 13:30 ～ 今日 08:30 的隔夜重磅訊息
 # ==========================================
 def parse_mops_datetime(date_str, time_str):
-    """解析民國字串轉為標準西元 datetime"""
+    """解析民國字串轉為標準西元 datetime（含台北時區）"""
     try:
         parts = date_str.split('/')
         year = int(parts[0]) + 1911
         month = int(parts[1])
         day = int(parts[2])
         time_clean = time_str.split()[0]
-        return datetime.strptime(f"{year}-{month:02d}-{day:02d} {time_clean}", "%Y-%m-%d %H:%M:%S")
+        dt = datetime.strptime(f"{year}-{month:02d}-{day:02d} {time_clean}", "%Y-%m-%d %H:%M:%S")
+        return dt.replace(tzinfo=TZ_TW)
     except Exception:
         return None
 
@@ -134,7 +138,7 @@ def get_overnight_mops(stock_id):
         "co_id": stock_id
     }
 
-    now = datetime.now()
+    now = datetime.now(TZ_TW)
     days_back = 3 if now.weekday() == 0 else 1
     start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
     end_window = now.replace(hour=8, minute=30, second=0, microsecond=0)
@@ -166,8 +170,6 @@ def get_overnight_mops(stock_id):
                 announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
 
         return announcements
-    except ValueError:
-        return []
     except Exception as e:
         print(f"⚠️ 解析 {stock_id} 盤前重訊失敗: {e}")
         return []
@@ -176,7 +178,7 @@ def get_overnight_mops(stock_id):
 # ==========================================
 # 3. 組裝包含 5/10/20/120 MA 的情報卡片
 # ==========================================
-def build_premarket_card(stock_info, stock_data, announcements):
+def build_premarket_card(stock_info, stock_data, announcements, countdown_str):
     """將隔夜重訊與多階均線防線組裝成一張 Discord Embed 卡片"""
     stock_id = stock_info["id"]
     stock_name = stock_info["name"]
@@ -186,7 +188,7 @@ def build_premarket_card(stock_info, stock_data, announcements):
         mops_content = "\n\n".join(announcements[:3])
     else:
         card_color = 0x2ECC71 if stock_data["profit_5d"] else 0xE74C3C
-        mops_content = "🟢 **隔夜無重大營運申報**\n（內部無利空事件，開盤主要關注外圍盤勢與美股連動）"
+        mops_content = "🟢 **隔夜無重大營運申報**\n（內部無利空事件，關注外圍美股與台指期夜盤）"
 
     def status_tag(is_profit, label):
         return f"🟢 **站穩{label}**" if is_profit else f"🔴 **跌破{label}**"
@@ -197,8 +199,8 @@ def build_premarket_card(stock_info, stock_data, announcements):
     st_120d = status_tag(stock_data["profit_120d"], "半年線")
 
     embed = {
-        "title": f"🌅 盤前情報雷達：{stock_name} ({stock_id})",
-        "description": f"前日收盤基準：`民國 {stock_data['date']}`｜監控區間：前日 13:30 ～ 今晨 08:30",
+        "title": f"🌅 盤前雷達：{stock_name} ({stock_id})",
+        "description": f"前日收盤基準：`民國 {stock_data['date']}`\n{countdown_str}",
         "color": card_color,
         "fields": [
             {
@@ -221,7 +223,11 @@ def build_premarket_card(stock_info, stock_data, announcements):
                 "value": mops_content,
                 "inline": False
             }
-        ]
+        ],
+        "footer": {
+            "text": "GitHub Actions 自動排程推送"
+        },
+        "timestamp": datetime.now(TZ_TW).isoformat()
     }
     return embed
 
@@ -230,11 +236,22 @@ def build_premarket_card(stock_info, stock_data, announcements):
 # 4. 主執行入口
 # ==========================================
 if __name__ == "__main__":
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    print(f"🚀 [{now_str}] 啟動包含 5/10/20/120 MA 的盤前雙標的雷達 (2330 + 0050)...")
+    now_tw = datetime.now(TZ_TW)
+    print(f"🚀 [{now_tw.strftime('%Y-%m-%d %H:%M:%S')}] 啟動盤前情報雷達 (2330 + 0050)...")
     
     if not DISCORD_WEBHOOK_URL:
         raise ValueError("❌ 找不到 DISCORD_WEBHOOK_URL 環境變數，請先在 GitHub Secrets 設定！")
+
+    # 計算開盤倒數
+    market_open = now_tw.replace(hour=9, minute=0, second=0, microsecond=0)
+    time_diff = market_open - now_tw
+    total_seconds = int(time_diff.total_seconds())
+
+    if total_seconds > 0:
+        minutes, seconds = divmod(total_seconds, 60)
+        countdown_str = f"⏳ 距離 09:00 開盤尚餘：**{minutes} 分 {seconds} 秒**"
+    else:
+        countdown_str = "🟢 **台股現已正式開盤交易中**"
 
     cards = []
 
@@ -245,14 +262,14 @@ if __name__ == "__main__":
 
         # 抓行情與 5/10/20/120 均線
         stock_data = get_twse_stock_data(sid)
-        time.sleep(1)
+        time.sleep(2)  # 標的之間休息 2 秒，安全防護
 
         # 抓 13:30 ~ 08:30 隔夜重訊
         mops_info = get_overnight_mops(sid)
-        time.sleep(1)
+        time.sleep(2)
 
         if stock_data:
-            card = build_premarket_card(item, stock_data, mops_info)
+            card = build_premarket_card(item, stock_data, mops_info, countdown_str)
             cards.append(card)
 
     if cards:
@@ -261,7 +278,7 @@ if __name__ == "__main__":
             "username": "台股盤前情報雷達",
             "embeds": cards
         }
-        res = requests.post(DISCORD_WEBHOOK_URL, json=payload)
+        res = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
         if res.status_code == 204:
             print("🎉 多週期盤前大禮包已順利送達頻道！")
         else:
