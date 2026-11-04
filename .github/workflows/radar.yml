@@ -3,7 +3,7 @@ name: 台股盤前雙標的情報雷達
 on:
   schedule:
     # 台灣時間週一至週五早上 08:30 ＝ UTC 時間 00:30 (分 時 日 月 星期)
-    - cron: '30 0 * * 1-5'
+    - cron: '36 0 * * 1-5'
   workflow_dispatch:
 
 jobs:
