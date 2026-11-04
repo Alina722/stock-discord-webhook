@@ -21,41 +21,53 @@ TARGET_STOCKS = [
 # ==========================================
 def get_twse_stock_data(stock_id):
     """
-    回溯抓取足夠月份以累積至少 120 筆收盤價，
-    精確計算 MA5, MA10, MA20, MA120
+    維持原汁原味 TWSE 官方 API 抓取 7 個月資料，
+    加入重試機制與完整錯誤 Log，避免在 GitHub Actions 被擋。
     """
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.twse.com.tw/zh/trading/historical/stock-day.html"
     }
     
     all_rows = []
     fields = []
     
-    now = datetime.now()
-    # 往前抓 7 個月，確保至少有 130~140 個交易日足以計算 120MA
+    now = datetime.now(TZ_TW)
+    
     for m in range(7):
         target_date = now - timedelta(days=m * 30)
         date_str = target_date.strftime("%Y%m01")
         url = f"https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?response=json&date={date_str}&stockNo={stock_id}"
         
-        try:
-            res = requests.get(url, headers=headers, timeout=10)
-            data = res.json()
-            if data.get("stat") == "OK" and "data" in data:
-                if not fields:
-                    fields = data.get("fields", [])
-                all_rows.extend(data["data"])
-            time.sleep(0.5)  # 禮貌性間隔，避免觸發證交所頻率限制
-        except Exception as e:
-            print(f"⚠️ 抓取 {stock_id} 月份 {date_str} 異常: {e}")
-            continue
+        # 增加單月重試機制（最多嘗試 2 次）
+        for attempt in range(2):
+            try:
+                res = requests.get(url, headers=headers, timeout=12)
+                data = res.json()
+                stat = data.get("stat")
+                
+                if stat == "OK" and "data" in data:
+                    if not fields:
+                        fields = data.get("fields", [])
+                    all_rows.extend(data["data"])
+                    time.sleep(0.8)  # 稍微拉長間隔到 0.8 秒，更安全
+                    break
+                elif "查詢頻率過高" in str(stat):
+                    print(f"⚠️ [{stock_id}] {date_str} 觸發頻率限制，休息 3 秒後重試...")
+                    time.sleep(3.5)
+                else:
+                    print(f"⚠️ [{stock_id}] {date_str} TWSE 回應非 OK: {stat}")
+                    break
+            except Exception as e:
+                print(f"⚠️ 抓取 {stock_id} 月份 {date_str} 異常: {e}")
+                time.sleep(2)
 
     if not all_rows:
+        print(f"❌ [{stock_id}] 未能累積任何歷史資料！")
         return None
 
     try:
         df = pd.DataFrame(all_rows, columns=fields)
-        # 去除跨月重複拉取到的日期並依時間排序
         df = df.drop_duplicates(subset=["日期"]).sort_values("日期").reset_index(drop=True)
         
         df["收盤價"] = df["收盤價"].astype(str).str.replace(",", "").astype(float)
@@ -87,7 +99,6 @@ def get_twse_stock_data(stock_id):
     except Exception as e:
         print(f"⚠️ 解析 {stock_id} 均線數據失敗: {e}")
         return None
-
 
 # ==========================================
 # 2. 抓取 13:30 ～ 今日 08:30 的隔夜重磅訊息
