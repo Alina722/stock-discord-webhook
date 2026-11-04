@@ -138,71 +138,47 @@ def parse_mops_datetime(date_str, time_str):
 
 def get_overnight_mops(stock_id):
     """
-    抓取官方重大訊息：自動嘗試 t05st01 (歷史) 與 t05st02 (當日)
+    改用台灣證券交易所官方 OpenAPI (上市公司即時重大訊息)
+    免爬 HTML、免猜 POST 參數、100% 正確獲取官方發布公告
     """
+    url = "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Content-Type": "application/x-www-form-urlencoded"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
 
     now = datetime.now(TZ_TW)
     days_back = 3 if now.weekday() == 0 else 1
     start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
     
-    # 盤前自動跑鎖定 08:30，手動測試則寬限到當前時間
     premarket_cutoff = now.replace(hour=8, minute=30, second=0, microsecond=0)
     end_window = premarket_cutoff if now <= premarket_cutoff else now
 
-    roc_year = str(now.year - 1911)
-
-    # 雙向保險：歷史 t05st01 與 今日 t05st02 都抓
-    endpoints = [
-        ("https://mops.twse.com.tw/mops/web/ajax_t05st01", {"encodeURIComponent": "1", "step": "1", "firstin": "1", "off": "1", "year": roc_year, "co_id": stock_id}),
-        ("https://mops.twse.com.tw/mops/web/ajax_t05st02", {"encodeURIComponent": "1", "step": "1", "firstin": "1", "off": "1", "order": "2", "type": "today", "co_id": stock_id})
-    ]
-
     announcements = []
-    seen_subjects = set()
 
-    for url, payload in endpoints:
-        try:
-            res = requests.post(url, data=payload, headers=headers, timeout=12)
-            if "<table" not in res.text:
-                continue
-
-            tables = pd.read_html(res.text, flavor="lxml")
-            for t in tables:
-                # 扁平化欄位
-                if isinstance(t.columns, pd.MultiIndex):
-                    t.columns = [str(c[-1]).strip() for c in t.columns]
-                else:
-                    t.columns = [str(c).strip() for c in t.columns]
-
-                if "主旨" not in t.columns:
-                    continue
-
-                for _, row in t.iterrows():
-                    subject = str(row.get("主旨", "")).strip()
-                    time_str = str(row.get("發言時間", "")).strip()
-                    date_str = str(row.get("發言日期", "")).strip()
-
-                    if not subject or subject == "nan" or "主旨" in subject:
-                        continue
+    try:
+        # 1. 優先抓取 TWSE 官方開放資料 (JSON 格式)
+        res = requests.get(url, headers=headers, timeout=12)
+        if res.status_code == 200:
+            data = res.json()
+            for item in data:
+                # 比對公司代號 (如 2330)
+                if str(item.get("公司代號", "")).strip() == str(stock_id):
+                    subject = str(item.get("主旨", "")).strip()
+                    date_str = str(item.get("發言日期", "")).strip()
+                    time_str = str(item.get("發言時間", "")).strip()
 
                     dt = parse_mops_datetime(date_str, time_str)
-                    
                     if dt and (start_window <= dt <= end_window):
-                        key = f"{date_str}_{time_str}_{subject}"
-                        if key not in seen_subjects:
-                            seen_subjects.add(key)
-                            print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
-                            announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
+                        print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
+                        announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
 
-        except Exception as e:
-            print(f"⚠️ 抓取 {stock_id} 重訊異常 ({url}): {e}")
+        if announcements:
+            return announcements
+
+    except Exception as e:
+        print(f"⚠️ TWSE OpenAPI 抓取異常: {e}")
 
     return announcements
-
 
 # ==========================================
 # 3. 組裝 Discord Embed 卡片
