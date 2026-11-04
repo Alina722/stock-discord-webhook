@@ -24,10 +24,6 @@ TZ_TW = ZoneInfo("Asia/Taipei")
 # 1. 抓取足量歷史資料並計算 MA5, MA10, MA20, MA120
 # ==========================================
 def get_twse_stock_data(stock_id):
-    """
-    維持原汁原味 TWSE 官方 API 抓取 7 個月資料，
-    加入重試機制與完整錯誤 Log，避免在 GitHub Actions 被擋。
-    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Referer": "https://www.twse.com.tw/zh/trading/historical/stock-day.html"
@@ -103,20 +99,15 @@ def get_twse_stock_data(stock_id):
 
 
 # ==========================================
-# 2. 抓取隔夜重大訊息（走官方 OpenAPI JSON 正門）
+# 2. 抓取隔夜重大訊息（相容 OpenAPI 欄位別名）
 # ==========================================
 def parse_mops_datetime(date_str, time_str):
-    """防呆解析：支援 1151103 / 115/11/03 與 155514 / 15:55:14"""
     try:
-        # 清理並提取所有數字
         d_clean = re.sub(r"\D", "", str(date_str))
-        
-        # 情況 A: 純數字格式 (如 1151103，後 4 碼固定為月日時)
         if len(d_clean) >= 6:
             year = int(d_clean[:-4]) + 1911
             month = int(d_clean[-4:-2])
             day = int(d_clean[-2:])
-        # 情況 B: 帶分隔符號格式 (如 115/11/03)
         elif "/" in str(date_str):
             parts = str(date_str).strip().split('/')
             year = int(parts[0]) + 1911
@@ -125,7 +116,6 @@ def parse_mops_datetime(date_str, time_str):
         else:
             return None
 
-        # 清理時間字串 (純數字)
         t_clean = re.sub(r"\D", "", str(time_str))
         if len(t_clean) >= 6:
             h = int(t_clean[:2])
@@ -141,10 +131,6 @@ def parse_mops_datetime(date_str, time_str):
         return None
 
 def get_overnight_mops(stock_id):
-    """
-    使用 TWSE 官方開放資料 OpenAPI (上市公司即時重大訊息)
-    免爬 HTML、免猜 POST 參數、100% 回傳標準 JSON
-    """
     url = "https://openapi.twse.com.tw/v1/opendata/t187ap04_L"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -164,16 +150,31 @@ def get_overnight_mops(stock_id):
         if res.status_code == 200:
             data = res.json()
             for item in data:
-                # 匹配公司代號（如 2330）
-                if str(item.get("公司代號", "")).strip() == str(stock_id):
-                    subject = str(item.get("主旨", "")).strip()
-                    date_str = str(item.get("發言日期", "")).strip()
-                    time_str = str(item.get("發言時間", "")).strip()
+                # 兼容公司代號欄位
+                cid = str(item.get("公司代號") or item.get("Code") or item.get("SecuritiesCompanyCode") or "").strip()
+                if cid == str(stock_id):
+                    # 兼容主旨欄位（涵蓋 Subject / 主旨 / 事由）
+                    subject = str(
+                        item.get("Subject") or 
+                        item.get("主旨") or 
+                        item.get("事由") or 
+                        item.get("重大訊息主旨") or ""
+                    ).strip()
+
+                    date_str = str(item.get("發言日期") or item.get("Date") or "").strip()
+                    time_str = str(item.get("發言時間") or item.get("Time") or "").strip()
 
                     dt = parse_mops_datetime(date_str, time_str)
                     if dt and (start_window <= dt <= end_window):
-                        print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
-                        announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
+                        t_clean = re.sub(r"\D", "", time_str)
+                        d_clean = re.sub(r"\D", "", date_str)
+                        display_date = f"{d_clean[:-4]}/{d_clean[-4:-2]}/{d_clean[-2:]}" if len(d_clean) >= 6 else date_str
+                        display_time = f"{t_clean[:2]}:{t_clean[2:4]}:{t_clean[4:6]}" if len(t_clean) >= 6 else time_str
+                        
+                        # 避免印出空白主旨
+                        content_text = subject if subject else "官方申報案件（無主旨文字）"
+                        print(f"🎯 成功捕捉重訊: [{display_date} {display_time}] {content_text}")
+                        announcements.append(f"⏱️ `{display_date} {display_time}`\n📢 **{content_text}**")
         else:
             print(f"⚠️ TWSE OpenAPI 回應狀態碼: {res.status_code}")
 
