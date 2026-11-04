@@ -16,6 +16,7 @@ TARGET_STOCKS = [
     {"id": "0050", "name": "元大台灣50"}
 ]
 
+# 嚴格鎖定台灣時區 (UTC+8)
 TZ_TW = ZoneInfo("Asia/Taipei")
 
 
@@ -42,7 +43,7 @@ def get_twse_stock_data(stock_id):
         date_str = target_date.strftime("%Y%m01")
         url = f"https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?response=json&date={date_str}&stockNo={stock_id}"
         
-        # 增加單月重試機制（最多嘗試 2 次）
+        # 單月重試機制（最多嘗試 2 次）
         for attempt in range(2):
             try:
                 res = requests.get(url, headers=headers, timeout=12)
@@ -103,8 +104,9 @@ def get_twse_stock_data(stock_id):
         print(f"⚠️ 解析 {stock_id} 均線數據失敗: {e}")
         return None
 
+
 # ==========================================
-# 2. 抓取 13:30 ～ 今日 08:30 的隔夜重磅訊息
+# 2. 抓取隔夜重大訊息（支援跨日，鎖定昨天 13:30 ～ 今日開盤前）
 # ==========================================
 def parse_mops_datetime(date_str, time_str):
     """解析民國字串轉為標準西元 datetime（含台北時區）"""
@@ -121,25 +123,25 @@ def parse_mops_datetime(date_str, time_str):
 
 def get_overnight_mops(stock_id):
     """
-    抓取官方重大訊息：支援跨日（包含昨日下午與今晨）
+    改用 ajax_t05st01 歷史年度介面，跨日精準捕獲昨日下午 13:30 至今日盤前的官方公告
     """
-    url = "https://mops.twse.com.tw/mops/web/ajax_t05st02"
+    url = "https://mops.twse.com.tw/mops/web/ajax_t05st01"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Content-Type": "application/x-www-form-urlencoded"
     }
 
     now = datetime.now(TZ_TW)
+    # 週一往前抓 3 天（涵蓋週五盤後與週末），其餘往前抓 1 天
     days_back = 3 if now.weekday() == 0 else 1
     start_window = (now - timedelta(days=days_back)).replace(hour=13, minute=30, second=0, microsecond=0)
-    end_window = now.replace(hour=8, minute=30, second=0, microsecond=0)
-    if now > end_window:
-        end_window = now
+    
+    # 盤前自動跑時以 08:30 為截止點；若白天手動測試則以當下時間為截止點
+    premarket_cutoff = now.replace(hour=8, minute=30, second=0, microsecond=0)
+    end_window = premarket_cutoff if now <= premarket_cutoff else now
 
-    # 民國年份（例如 2026 年為 115）
     roc_year = str(now.year - 1911)
 
-    # 切換為查詢該年度歷史重訊，確保昨日下午的公告能被撈回
     payload = {
         "encodeURIComponent": "1",
         "step": "1",
@@ -154,44 +156,48 @@ def get_overnight_mops(stock_id):
     try:
         res = requests.post(url, data=payload, headers=headers, timeout=12)
         if "<table" not in res.text:
+            print(f"⚠️ [{stock_id}] MOPS 回傳內容無 table")
             return []
 
         tables = pd.read_html(res.text, flavor="lxml")
-        
-        # 尋找含有「主旨」與「發言時間」的表格
         target_df = None
         for t in tables:
-            if "主旨" in t.columns and "發言時間" in t.columns:
+            if any("主旨" in str(col) for col in t.columns):
                 target_df = t
                 break
 
         if target_df is None:
+            print(f"⚠️ [{stock_id}] 找不到包含主旨的表格")
             return []
+
+        # 扁平化多重欄位
+        if isinstance(target_df.columns, pd.MultiIndex):
+            target_df.columns = [c[-1] for c in target_df.columns]
 
         for _, row in target_df.iterrows():
             subject = str(row.get("主旨", "")).strip()
             time_str = str(row.get("發言時間", "")).strip()
             date_str = str(row.get("發言日期", "")).strip()
 
-            if not subject or subject == "nan":
+            if not subject or subject == "nan" or "主旨" in subject:
                 continue
 
             dt = parse_mops_datetime(date_str, time_str)
-            # 精準比對時間窗口（昨日 13:30 ~ 今日 08:30）
             if dt and (start_window <= dt <= end_window):
+                print(f"🎯 成功捕捉重訊: [{date_str} {time_str}] {subject}")
                 announcements.append(f"⏱️ `{date_str} {time_str}`\n📢 **{subject}**")
 
         return announcements
+
     except Exception as e:
         print(f"⚠️ 解析 {stock_id} 盤前重訊失敗: {e}")
         return []
 
 
 # ==========================================
-# 3. 組裝包含 5/10/20/120 MA 的情報卡片
+# 3. 組裝 Discord Embed 卡片
 # ==========================================
 def build_premarket_card(stock_info, stock_data, announcements, countdown_str):
-    """將隔夜重訊與多階均線防線組裝成一張 Discord Embed 卡片"""
     stock_id = stock_info["id"]
     stock_name = stock_info["name"]
 
@@ -274,9 +280,9 @@ if __name__ == "__main__":
 
         # 抓行情與 5/10/20/120 均線
         stock_data = get_twse_stock_data(sid)
-        time.sleep(2)  # 標的之間休息 2 秒，安全防護
+        time.sleep(2)
 
-        # 抓 13:30 ~ 08:30 隔夜重訊
+        # 抓隔夜重訊（包含昨日下午與今晨）
         mops_info = get_overnight_mops(sid)
         time.sleep(2)
 
